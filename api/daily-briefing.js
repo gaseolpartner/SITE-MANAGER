@@ -98,9 +98,28 @@ async function callGeminiOnce(model, prompt, apiKey, timeoutMs) {
   }
 }
 
+// 정해 둔 모델이 모두 종료/사용불가(404·400)면, Google 이 지금 제공하는 flash 계열 중 최신 모델을 찾아 씀
+async function discoverModels(apiKey) {
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${apiKey}`, { signal: AbortSignal.timeout(15000) });
+    const j = await r.json();
+    const ver = n => (n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || '0';
+    return (j.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => m.name.replace(/^models\//, ''))
+      .filter(n => /^gemini-\d+(\.\d+)?-flash(-lite)?$/.test(n))
+      .sort((a, b) => (parseFloat(ver(b)) - parseFloat(ver(a))) || (a.includes('lite') ? -1 : 1))
+      .filter(n => !GEMINI_MODELS.includes(n))
+      .slice(0, 3);
+  } catch (_) { return []; }
+}
+
 async function callGemini(prompt, apiKey, deadline) {
   const errors = [];
-  for (const model of GEMINI_MODELS) {
+  const models = [...GEMINI_MODELS];
+  let discovered = false;
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
     for (let attempt = 1; attempt <= 2; attempt++) {
       const left = deadline - Date.now();
       if (left < 20000) throw new Error('Gemini 시간 초과: ' + errors.join(' | '));
@@ -115,8 +134,32 @@ async function callGemini(prompt, apiKey, deadline) {
         await new Promise(r => setTimeout(r, 5000));
       }
     }
+    if (i === models.length - 1 && !discovered) {
+      discovered = true;
+      models.push(...await discoverModels(apiKey));
+    }
   }
   throw new Error('Gemini API 실패: ' + errors.join(' | '));
+}
+
+// 실패하면 운영자 메일로 알림 (가입 알림과 같은 Resend 키 사용)
+async function sendAlert(subject, text) {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return false;
+  try {
+    const esc = t => String(t).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: process.env.NOTIFY_FROM || '가설파트너 알림 <onboarding@resend.dev>',
+        to: [process.env.NOTIFY_EMAIL || 'fc112@naver.com'],
+        subject,
+        html: `<div style="font-family:'Malgun Gothic',sans-serif;max-width:560px"><div style="background:#1B1B1B;color:#fff;padding:14px 18px;border-bottom:4px solid #F2B705;font-weight:800">가설파트너 · 현장관리</div><pre style="white-space:pre-wrap;font-size:13px">${esc(text)}</pre><p><a href="https://site-manager-kappa.vercel.app/">현장관리 열기</a></p></div>`
+      })
+    });
+    return r.ok;
+  } catch (_) { return false; }
 }
 
 // AI 가 만든 SQL 은 이 표·컬럼에만 반영 (그 외 표 — 회원·권한 등 — 는 절대 건드리지 않음)
@@ -153,6 +196,12 @@ module.exports = async (req, res) => {
       await supabase.from('activity_logs').insert([{ user_name: '자동 브리핑', action_type: action, target_table: 'briefings', target_name: getKSTDateStr(), details }]);
     } catch (_) { /* 기록 실패는 무시 */ }
   };
+  // 재시도 예약(?retry=1·2): 오늘 브리핑이 이미 있으면 아무것도 안 함
+  const retry = String((req.query && req.query.retry) || '');
+  if (retry) {
+    const { data: done } = await supabase.from('briefings').select('date').eq('date', getKSTDateStr()).maybeSingle();
+    if (done) return res.status(200).json({ ok: true, skipped: '오늘 브리핑 이미 있음' });
+  }
   try {
 
     const { data: salesPlan, error: spError } = await supabase.from('sales_plan').select('*');
@@ -381,7 +430,11 @@ ${newsBlock}
     await logRun('briefing_ok', { model: usedModel, news: news.length, inserts: result.inserts, upserts: result.upserts, updates: result.updates, deleted: result.deleted });
     return res.status(200).json({ ok: true, ...result, gemini_length: fullText.length, model: usedModel, news: news.length });
   } catch (e) {
-    await logRun('briefing_fail', { error: String(e.message || e).substring(0, 1500) });
+    const errText = String(e.message || e).substring(0, 1500);
+    const next = { '': '09:30', '1': '12:00', '2': '' }[retry];
+    const mailed = await sendAlert(`[현장관리] 자동 브리핑 실패 (${getKSTDateStr()}${retry ? ' 재시도 ' + retry : ''})`,
+      `오늘 자동 브리핑(신규 현장 수집)이 실패했습니다.\n${next ? '오늘 ' + next + ' 에 자동으로 다시 시도합니다.' : '오늘 마지막 재시도까지 실패했습니다. 확인이 필요합니다.'}\n\n원인:\n${errText}`);
+    await logRun('briefing_fail', { error: errText, retry, mailed });
     return res.status(500).json({ error: e.message, stack: e.stack });
   }
 };

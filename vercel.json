@@ -6,9 +6,8 @@
     }
   },
   "crons": [
-    {
-      "path": "/api/daily-briefing",
-      "schedule": "0 23 * * *"
-    }
+    { "path": "/api/daily-briefing", "schedule": "0 23 * * *" },
+    { "path": "/api/daily-briefing?retry=1", "schedule": "30 0 * * *" },
+    { "path": "/api/daily-briefing?retry=2", "schedule": "0 3 * * *" }
   ]
 }

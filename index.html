@@ -838,7 +838,8 @@
             if (!dateStr) dateStr = getLocalDateStr();
             const data = briefings[dateStr], container = document.getElementById('briefingContent');
             if (!data || !data.raw_content) {
-                container.innerHTML = '<div class="no-briefing"><div class="icon">📭</div><h3>등록된 브리핑이 없습니다</h3><p class="w-only">이 날짜에 브리핑을 추가해보세요.</p><button class="btn btn-primary w-only" onclick="openPasteModal()">📋 붙여넣기로 추가</button></div>';
+                container.innerHTML = '<div class="no-briefing"><div class="icon">📭</div><h3>등록된 브리핑이 없습니다</h3><p class="w-only">이 날짜에 브리핑을 추가해보세요.</p><button class="btn btn-primary w-only" onclick="openPasteModal()">📋 붙여넣기로 추가</button><div id="briefingFailNote"></div></div>';
+                if (currentUser && currentUser.role === 'admin') showBriefingFailNote(dateStr);
                 return;
             }
             let html = data.raw_content
@@ -849,6 +850,18 @@
                 .replace(/\n/g, '<br>');
             container.innerHTML = '<div class="analysis-card" style="background:#fff;padding:24px;line-height:1.8">' + html + '</div>'
                 + '<p style="margin-top:8px;font-size:12px;color:var(--text-light)">※ 공시·기사를 바탕으로 정리한 내용입니다. 세부 사항은 직접 확인하세요.</p>';
+        }
+
+        // 관리자: 그날 자동 브리핑이 실패했으면 원인을 보여 줌
+        async function showBriefingFailNote(dateStr) {
+            try {
+                const { data } = await db.from('activity_logs').select('action_type,created_at,details').eq('user_name', '자동 브리핑').eq('target_name', dateStr).order('created_at', { ascending: false }).limit(1);
+                const el = document.getElementById('briefingFailNote');
+                if (!el || !data || !data[0] || data[0].action_type !== 'briefing_fail') return;
+                const when = new Date(data[0].created_at).toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit' });
+                const msg = String((data[0].details && data[0].details.error) || '').slice(0, 300).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+                el.innerHTML = '<p style="margin-top:14px;padding:10px 12px;background:#FFF4F4;border:1px solid #F5C2C2;border-radius:8px;color:#B42318;font-size:13px;text-align:left">⚠️ 자동 브리핑 실패 (' + when + ')<br>' + msg + '</p>';
+            } catch (e) { /* 무시 */ }
         }
 
         function openPasteModal() { if (!guardWrite()) return; document.getElementById('pasteContent').value = ''; document.getElementById('pasteDate').value = getLocalDateStr(); openModal('pasteModal'); }
