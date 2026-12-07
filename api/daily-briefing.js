@@ -30,57 +30,58 @@ function parseSqlValues(valStr) {
   return values;
 }
 
-async function callGemini(prompt, apiKey) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-  const body = JSON.stringify({
-    contents: [{ parts: [{ text: prompt }] }],
-    tools: [{ google_search: {} }],
-    generationConfig: { temperature: 0.7, maxOutputTokens: 6000, thinkingConfig: { thinkingBudget: 0 } }
-  });
+// 2026-12-01 Google 이 gemini-2.5-flash 를 종료함 → 예전 설정(temperature, thinkingBudget:0)으로는 실패.
+// 앞 모델이 안 되면 다음 모델로 자동 전환. Vercel 환경변수 GEMINI_MODEL 로 바꿀 수 있음.
+const GEMINI_MODELS = (process.env.GEMINI_MODEL || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+  .split(',').map(s => s.trim()).filter(Boolean);
 
-  const maxAttempts = 3;
-  let lastError = '';
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 45000);
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
-      const json = await res.json();
-      if (!res.ok) {
-        lastError = 'HTTP ' + res.status + ': ' + JSON.stringify(json).substring(0, 300);
-        if ((res.status === 503 || res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
-          await new Promise(r => setTimeout(r, attempt * 5000));
-          continue;
-        }
-        throw new Error('Gemini API: ' + lastError);
+async function callGeminiOnce(model, prompt, apiKey, timeoutMs) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+  const body = JSON.stringify({
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    tools: [{ google_search: {} }],
+    generationConfig: { maxOutputTokens: 8000 }
+  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: controller.signal });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(`${model} HTTP ${res.status}: ` + JSON.stringify(json).substring(0, 300));
+      err.status = res.status;
+      throw err;
+    }
+    const text = json.candidates?.[0]?.content?.parts?.filter(p => p.text && !p.thought).map(p => p.text).join('\n') || '';
+    if (!text) throw new Error(`${model} empty response: ` + JSON.stringify(json).substring(0, 300));
+    return text;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`${model} timeout (>${Math.round(timeoutMs / 1000)}s)`);
+    throw e;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function callGemini(prompt, apiKey, deadline) {
+  const errors = [];
+  for (const model of GEMINI_MODELS) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const left = deadline - Date.now();
+      if (left < 20000) throw new Error('Gemini 시간 초과: ' + errors.join(' | '));
+      try {
+        const text = await callGeminiOnce(model, prompt, apiKey, Math.min(120000, left - 10000));
+        return { text, model };
+      } catch (e) {
+        errors.push(e.message || String(e));
+        // 429/5xx/빈 응답/시간초과는 같은 모델로 한 번 더, 그 외(404·400 등)는 바로 다음 모델로
+        const retryable = !e.status || e.status === 429 || e.status >= 500;
+        if (!retryable) break;
+        await new Promise(r => setTimeout(r, 5000));
       }
-      const text = json.candidates?.[0]?.content?.parts?.map(p => p.text).filter(Boolean).join('\n') || '';
-      if (!text) {
-        lastError = 'Empty response: ' + JSON.stringify(json).substring(0, 300);
-        if (attempt < maxAttempts) {
-          await new Promise(r => setTimeout(r, attempt * 5000));
-          continue;
-        }
-        throw new Error(lastError);
-      }
-      return text;
-    } catch (e) {
-      clearTimeout(timeoutId);
-      lastError = e.message || String(e);
-      if (e.name === 'AbortError') lastError = 'Timeout (>45s)';
-      if (attempt < maxAttempts) {
-        await new Promise(r => setTimeout(r, attempt * 5000));
-        continue;
-      }
-      throw new Error('Gemini API failed after ' + maxAttempts + ' attempts: ' + lastError);
     }
   }
+  throw new Error('Gemini API 실패: ' + errors.join(' | '));
 }
 
 // AI 가 만든 SQL 은 이 표·컬럼에만 반영 (그 외 표 — 회원·권한 등 — 는 절대 건드리지 않음)
@@ -109,6 +110,7 @@ module.exports = async (req, res) => {
     return res.status(500).json({ error: 'Missing env vars', need: ['SUPABASE_URL', 'SUPABASE_SERVICE_KEY', 'GEMINI_API_KEY'] });
   }
 
+  const deadline = Date.now() + 280000; // vercel.json maxDuration 300초 안에서 끝내기
   try {
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
@@ -196,7 +198,7 @@ ${JSON.stringify(contextRows, null, 2)}
 위 데이터를 참고하되, 오늘자 최신 뉴스(Google Search)에서 발굴한 신규 수주 건을 반드시 포함하세요.
 이메일/리포트로 받는 수준의 **전문적인 분석 리포트**를 작성하세요.`;
 
-    const fullText = await callGemini(prompt, GEMINI_API_KEY);
+    const { text: fullText, model: usedModel } = await callGemini(prompt, GEMINI_API_KEY, deadline);
 
     const sqlIdx = fullText.search(/💾\s*\[DB\s*업로드용\]/);
     let briefingText = sqlIdx > 0 ? fullText.substring(0, sqlIdx).trim() : fullText;
@@ -327,7 +329,7 @@ ${JSON.stringify(contextRows, null, 2)}
       }
     }
 
-    return res.status(200).json({ ok: true, ...result, gemini_length: fullText.length });
+    return res.status(200).json({ ok: true, ...result, gemini_length: fullText.length, model: usedModel });
   } catch (e) {
     return res.status(500).json({ error: e.message, stack: e.stack });
   }
