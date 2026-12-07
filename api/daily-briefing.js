@@ -30,9 +30,11 @@ function parseSqlValues(valStr) {
   return values;
 }
 
-// 2026-12-01 Google 이 gemini-2.5-flash 를 종료함 → 예전 설정(temperature, thinkingBudget:0)으로는 실패.
-// 앞 모델이 안 되면 다음 모델로 자동 전환. Vercel 환경변수 GEMINI_MODEL 로 바꿀 수 있음.
-const GEMINI_MODELS = (process.env.GEMINI_MODEL || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+// 2026-12-01 Google 이 gemini-2.5-flash 를 종료함 → 12/3부터 브리핑이 멈췄던 원인.
+// 무료 등급에서는 Gemini 3 이상 모델의 구글 검색(그라운딩) 한도가 0 이라, 검색 무료인 gemini-2.5-flash-lite 를 먼저 씀.
+// (Gemini 결제를 켜면 GEMINI_MODEL=gemini-3.6-flash 처럼 Vercel 환경변수로 바꿀 수 있음)
+// 앞 모델이 안 되면 다음 모델로 자동 전환.
+const GEMINI_MODELS = (process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite,gemini-3.6-flash')
   .split(',').map(s => s.trim()).filter(Boolean);
 
 async function callGeminiOnce(model, prompt, apiKey, timeoutMs) {
@@ -48,7 +50,7 @@ async function callGeminiOnce(model, prompt, apiKey, timeoutMs) {
     const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: controller.signal });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const err = new Error(`${model} HTTP ${res.status}: ` + JSON.stringify(json).substring(0, 300));
+      const err = new Error(`${model} HTTP ${res.status}: ` + JSON.stringify(json).substring(0, 1200));
       err.status = res.status;
       throw err;
     }
