@@ -111,8 +111,14 @@ module.exports = async (req, res) => {
   }
 
   const deadline = Date.now() + 280000; // vercel.json maxDuration 300초 안에서 끝내기
+  const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+  // 실행 결과를 activity_logs 에 남김 (Vercel 무료 요금제는 로그가 1시간만 남아서, 실패 원인을 나중에 보려고)
+  const logRun = async (action, details) => {
+    try {
+      await supabase.from('activity_logs').insert([{ user_name: '자동 브리핑', action_type: action, target_table: 'briefings', target_name: getKSTDateStr(), details }]);
+    } catch (_) { /* 기록 실패는 무시 */ }
+  };
   try {
-    const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
     const { data: salesPlan, error: spError } = await supabase.from('sales_plan').select('*');
     if (spError) throw spError;
@@ -329,8 +335,10 @@ ${JSON.stringify(contextRows, null, 2)}
       }
     }
 
+    await logRun('briefing_ok', { model: usedModel, inserts: result.inserts, upserts: result.upserts, updates: result.updates, deleted: result.deleted });
     return res.status(200).json({ ok: true, ...result, gemini_length: fullText.length, model: usedModel });
   } catch (e) {
+    await logRun('briefing_fail', { error: String(e.message || e).substring(0, 1500) });
     return res.status(500).json({ error: e.message, stack: e.stack });
   }
 };
