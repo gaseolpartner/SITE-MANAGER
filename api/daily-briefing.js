@@ -31,17 +31,50 @@ function parseSqlValues(valStr) {
 }
 
 // 2026-12-01 Google 이 gemini-2.5-flash 를 종료함 → 12/3부터 브리핑이 멈췄던 원인.
-// 무료 등급에서는 Gemini 3 이상 모델의 구글 검색(그라운딩) 한도가 0 이라, 검색 무료인 gemini-2.5-flash-lite 를 먼저 씀.
-// (Gemini 결제를 켜면 GEMINI_MODEL=gemini-3.6-flash 처럼 Vercel 환경변수로 바꿀 수 있음)
-// 앞 모델이 안 되면 다음 모델로 자동 전환.
-const GEMINI_MODELS = (process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite,gemini-3.6-flash')
+// 무료 등급에서는 새 모델(Gemini 3 이상)의 구글 검색 한도가 0 이고, 2.5 계열은 새로 쓸 수 없음.
+// 그래서 구글 뉴스 RSS(무료·키 불필요)로 최근 7일 수주 기사를 직접 모아 AI 에 넘겨 줌.
+// - GEMINI_MODEL: 쓸 모델(쉼표로 여러 개, 앞이 안 되면 다음). 기본 gemini-3.5-flash-lite (무료 하루 500회)
+// - GEMINI_SEARCH=1: Gemini 결제를 켰을 때만. AI 가 구글 검색도 직접 하게 함
+const GEMINI_MODELS = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite,gemini-3.6-flash')
   .split(',').map(s => s.trim()).filter(Boolean);
+const USE_SEARCH = process.env.GEMINI_SEARCH === '1';
+
+const NEWS_QUERIES = ['시공사 선정', '수주 공사 계약', '도급계약 체결 건설', '재건축 시공사', '재개발 수주',
+  '공공주택 건설공사 낙찰', '물류센터 신축 수주', '데이터센터 건설 수주', '플랜트 수주 건설', '골조 공사 수주'];
+
+function decodeXml(t) {
+  return String(t || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+    .replace(/<[^>]+>/g, '').trim();
+}
+
+async function fetchNews() {
+  const seen = new Set(), items = [];
+  await Promise.all(NEWS_QUERIES.map(async q => {
+    try {
+      const url = 'https://news.google.com/rss/search?q=' + encodeURIComponent(q + ' when:7d') + '&hl=ko&gl=KR&ceid=KR:ko';
+      const r = await fetch(url, { signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'Mozilla/5.0' } });
+      if (!r.ok) return;
+      const xml = await r.text();
+      for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+        const title = decodeXml((m[1].match(/<title>([\s\S]*?)<\/title>/) || [])[1]);
+        const pub = decodeXml((m[1].match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1]);
+        const key = title.replace(/\s+-\s+[^-]+$/, '').replace(/\s+/g, '');
+        if (!title || seen.has(key)) continue;
+        seen.add(key);
+        const d = new Date(pub);
+        items.push({ title, date: isNaN(d) ? '' : new Date(d.getTime() + 9 * 3600000).toISOString().slice(0, 10), t: isNaN(d) ? 0 : d.getTime() });
+      }
+    } catch (_) { /* 한 검색어 실패는 건너뜀 */ }
+  }));
+  return items.sort((x, y) => y.t - x.t).slice(0, 150);
+}
 
 async function callGeminiOnce(model, prompt, apiKey, timeoutMs) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
   const body = JSON.stringify({
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    tools: [{ google_search: {} }],
+    ...(USE_SEARCH ? { tools: [{ google_search: {} }] } : {}),
     generationConfig: { maxOutputTokens: 8000 }
   });
   const controller = new AbortController();
@@ -141,11 +174,15 @@ module.exports = async (req, res) => {
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
     const cutoffDate = sevenDaysAgo.toISOString().split('T')[0];
 
+    const news = await fetchNews();
+    if (!USE_SEARCH && news.length < 5) throw new Error('뉴스 수집 실패 (구글 뉴스 RSS ' + news.length + '건)');
+    const newsBlock = news.map(n => `- ${n.date} ${n.title}`).join('\n');
+
     const prompt = `당신은 건설/골조(철콘) 수주 브리핑 전문 분석가입니다.
 오늘 날짜: ${headerDate} (KST)
 
 # 작업
-오늘자 국내 건설/수주 뉴스를 Google Search로 폭넓게 조사하여, 아래 EXACT 형식으로 일일 브리핑을 작성하세요.
+아래 '최근 7일 뉴스 헤드라인'(구글 뉴스에서 모은 실제 기사 제목)을 근거로, 아래 EXACT 형식으로 일일 브리핑을 작성하세요.
 **상세하게**, **풍부하게**, **여러 항목**을 포함해야 합니다. 짧은 답변은 거부됩니다.
 
 # 작성 규칙
@@ -203,7 +240,11 @@ DELETE FROM sales_plan WHERE contract_date < '${cutoffDate}';
 # 현재 DB에 등록된 sales_plan (최대 40건 미리보기)
 ${JSON.stringify(contextRows, null, 2)}
 
-위 데이터를 참고하되, 오늘자 최신 뉴스(Google Search)에서 발굴한 신규 수주 건을 반드시 포함하세요.
+# 최근 7일 뉴스 헤드라인 (날짜는 KST, 제목 끝은 언론사)
+${newsBlock}
+
+위 헤드라인에 실제로 나온 국내 건설 수주·시공사 선정 건만 쓰세요. 헤드라인에 없는 현장·금액을 지어내지 마세요(금액이 없으면 '규모: 미공개').
+해외·방산·원전 정책 기사처럼 국내 골조 영업과 무관한 건은 빼세요. 이미 DB에 있는 현장은 새 소식이 있을 때만 [UPDATE] 로 쓰세요.
 이메일/리포트로 받는 수준의 **전문적인 분석 리포트**를 작성하세요.`;
 
     const { text: fullText, model: usedModel } = await callGemini(prompt, GEMINI_API_KEY, deadline);
@@ -337,8 +378,8 @@ ${JSON.stringify(contextRows, null, 2)}
       }
     }
 
-    await logRun('briefing_ok', { model: usedModel, inserts: result.inserts, upserts: result.upserts, updates: result.updates, deleted: result.deleted });
-    return res.status(200).json({ ok: true, ...result, gemini_length: fullText.length, model: usedModel });
+    await logRun('briefing_ok', { model: usedModel, news: news.length, inserts: result.inserts, upserts: result.upserts, updates: result.updates, deleted: result.deleted });
+    return res.status(200).json({ ok: true, ...result, gemini_length: fullText.length, model: usedModel, news: news.length });
   } catch (e) {
     await logRun('briefing_fail', { error: String(e.message || e).substring(0, 1500) });
     return res.status(500).json({ error: e.message, stack: e.stack });
